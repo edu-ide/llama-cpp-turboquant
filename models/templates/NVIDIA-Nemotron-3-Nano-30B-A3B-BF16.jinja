@@ -10,6 +10,7 @@
     {%- endif %}
 {% endmacro %}
 {%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}
+{%- set reasoning_budget = reasoning_budget if reasoning_budget is defined else None %}
 {%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}
 
 {%- set ns = namespace(last_user_idx = -1) %}
@@ -24,7 +25,7 @@
     {%- set system_message = messages[0]["content"] %}
     {%- set loop_messages = messages[1:] %}
 {%- else %}
-    {%- set system_message = "" %}
+    {%- set system_message = "You are a helpful and harmless assistant.\n\nYou are not allowed to use any tools." %}
     {%- set loop_messages = messages %}
 {%- endif %}
 {%- if not tools is defined %}
@@ -176,7 +177,11 @@
     {%- elif message.role == "user" or message.role == "system" %}
         {{- '<|im_start|>' + message.role + '\n' }}
         {%- set content = message.content | string %}
-        {{- content }}
+        {%- if message.role == "user" and loop.index0 == ns.last_user_idx and reasoning_budget is not none %}
+            {{- content + '\n\n{thinking token budget: ' + (reasoning_budget | string) + '}' }}
+        {%- else %}
+            {{- content }}
+        {%- endif %}
         {{- '<|im_end|>\n' }}
     {%- elif message.role == "tool" %}
         {%- if loop.previtem and loop.previtem.role != "tool" %}
