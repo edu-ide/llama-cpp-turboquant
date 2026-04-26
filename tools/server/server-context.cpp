@@ -57,6 +57,7 @@ struct server_slot {
     mtmd_context * mctx = nullptr;
 
     common_speculative * spec = nullptr;
+    bool spec_replay_partial_state = false;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -148,6 +149,8 @@ struct server_slot {
 
     llama_token  sampled; // in speculative mode, this is the last accepted token
     llama_tokens drafted;
+    std::vector<uint8_t> spec_replay_state;
+    int32_t spec_replay_n_tokens = 0;
 
     // stats
     size_t n_sent_text = 0; // number of sent text character
@@ -179,6 +182,8 @@ struct server_slot {
 
         drafted.clear();
         i_batch_dft.clear();
+        spec_replay_state.clear();
+        spec_replay_n_tokens = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -765,7 +770,15 @@ private:
         slots.clear();
 
         const bool can_spec = common_speculative_is_compat(ctx);
-        if (!can_spec) {
+        const bool can_spec_replay_partial_state =
+            !can_spec &&
+            params_base.n_parallel == 1 &&
+            params_base.speculative.type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+
+        if (can_spec_replay_partial_state) {
+            SRV_WRN("%s",
+                    "speculative ngram-mod will use partial-state restore/replay because this context does not support tail rollback\n");
+        } else if (!can_spec) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
 
@@ -781,14 +794,19 @@ private:
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             // try speculative decoding
-            if (can_spec) {
+            if (can_spec || can_spec_replay_partial_state) {
+                slot.spec_replay_partial_state = can_spec_replay_partial_state;
                 slot.spec = common_speculative_init(params_base.speculative, slot.ctx);
                 if (slot.spec) {
                     if (mctx) {
                         SRV_ERR("%s\n", "speculative decoding is not supported with multimodal");
                         return false;
                     }
-                    SLT_INF(slot, "%s", "speculative decoding context initialized\n");
+                    if (slot.spec_replay_partial_state) {
+                        SLT_INF(slot, "%s", "speculative decoding context initialized with partial-state restore/replay\n");
+                    } else {
+                        SLT_INF(slot, "%s", "speculative decoding context initialized\n");
+                    }
                 } else {
                     SLT_INF(slot, "%s", "speculative decoding context not initialized\n");
                 }
@@ -2116,12 +2134,28 @@ private:
                     draft.resize(n_draft_max);
                 }
 
+                const bool use_draft = slot.task->params.speculative.n_min <= (int) draft.size();
+
+                if (use_draft && slot.spec_replay_partial_state) {
+                    const size_t checkpoint_size =
+                        llama_state_seq_get_size_ext(ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                    slot.spec_replay_state.resize(checkpoint_size);
+                    slot.spec_replay_n_tokens = slot.prompt.n_tokens();
+
+                    llama_state_seq_get_data_ext(ctx, slot.spec_replay_state.data(), checkpoint_size, slot.id,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                } else {
+                    slot.spec_replay_state.clear();
+                    slot.spec_replay_n_tokens = 0;
+                }
+
                 // add the sampled token to the batch
                 slot.i_batch_dft.push_back(batch.n_tokens);
                 common_batch_add(batch, slot.sampled, slot.prompt.tokens.pos_next(), { slot.id }, true);
                 slot.prompt.tokens.push_back(slot.sampled);
 
-                if (slot.task->params.speculative.n_min > (int) draft.size()) {
+                if (!use_draft) {
                     SLT_DBG(slot, "ignoring small draft: %d < %d\n", (int) draft.size(), slot.task->params.speculative.n_min);
                     // fallback to normal decoding
                     slot.i_batch = slot.i_batch_dft[0];
@@ -2909,11 +2943,18 @@ private:
                 }
 
                 const size_t n_draft = slot.drafted.size();
+                const llama_token sampled_prev = slot.sampled;
 
                 // the accepted tokens from the speculation
                 const auto ids = common_sampler_sample_and_accept_n(slot.smpl.get(), ctx, slot.i_batch_dft, slot.drafted);
                 slot.i_batch_dft.clear();
                 slot.drafted.clear();
+
+                const size_t n_accepted_draft = ids.size() - 1;
+                const bool replay_partial_state =
+                    slot.spec_replay_partial_state &&
+                    !slot.spec_replay_state.empty() &&
+                    n_accepted_draft < n_draft;
 
                 const int64_t t_current = ggml_time_us();
 
@@ -2922,19 +2963,57 @@ private:
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
                 // update how many tokens out of those tested were accepted
-                slot.n_draft_accepted += ids.size() - 1;
+                slot.n_draft_accepted += n_accepted_draft;
 
                 // inform the speculative decoding about the number of accepted tokens
-                common_speculative_accept(slot.spec, ids.size() - 1);
+                common_speculative_accept(slot.spec, n_accepted_draft);
 
-                // rollback to the state before sampling the draft tokens
-                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+                if (replay_partial_state) {
+                    llama_tokens replay_tokens;
+                    replay_tokens.reserve(n_accepted_draft + 1);
+                    replay_tokens.push_back(sampled_prev);
+                    replay_tokens.insert(replay_tokens.end(), ids.begin(), ids.end() - 1);
 
-                // add accepted tokens to the prompt
-                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                    llama_state_seq_set_data_ext(ctx, slot.spec_replay_state.data(), slot.spec_replay_state.size(), slot.id,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx), slot.id, slot.spec_replay_n_tokens, -1)) {
+                        SLT_ERR(slot, "%s", "failed to remove rejected speculative tokens after partial-state restore\n");
+                        send_error(slot, "Failed to recover speculative decoding state.");
+                        slot.release();
+                        continue;
+                    }
+
+                    llama_batch replay_batch = llama_batch_init(replay_tokens.size(), 0, 1);
+                    for (size_t i = 0; i < replay_tokens.size(); i++) {
+                        common_batch_add(replay_batch, replay_tokens[i], slot.spec_replay_n_tokens + i, { slot.id }, false);
+                    }
+
+                    const int replay_ret = llama_decode(ctx, replay_batch);
+                    llama_batch_free(replay_batch);
+
+                    if (replay_ret != 0) {
+                        SLT_ERR(slot, "failed to replay accepted speculative tokens, ret = %d\n", replay_ret);
+                        send_error(slot, "Failed to recover speculative decoding state.");
+                        slot.release();
+                        continue;
+                    }
+
+                    slot.prompt.tokens.keep_first(slot.spec_replay_n_tokens);
+                    slot.prompt.tokens.insert(replay_tokens);
+                } else {
+                    // rollback to the state before sampling the draft tokens
+                    slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+
+                    // add accepted tokens to the prompt
+                    slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+
+                    llama_memory_seq_rm(llama_get_memory(ctx), slot.id, slot.prompt.n_tokens(), -1);
+                }
+
+                slot.spec_replay_state.clear();
+                slot.spec_replay_n_tokens = 0;
                 slot.sampled = ids.back(); // last accepted token
-
-                llama_memory_seq_rm(llama_get_memory(ctx), slot.id, slot.prompt.n_tokens(), -1);
 
                 for (size_t i = 0; i < ids.size(); ++i) {
                     completion_token_output result;
