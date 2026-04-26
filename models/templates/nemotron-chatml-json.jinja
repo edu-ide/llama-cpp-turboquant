@@ -1,0 +1,39 @@
+{%- for message in messages -%}
+    {{- '<|im_start|>' + message['role'] + '\n' -}}
+    {%- if message['role'] == 'system' -%}
+        {{- message['content'] | trim -}}
+        {%- if tools is defined and tools|length > 0 -%}
+            {{- '\n\n# TOOLS\n\nYou are provided with the following tools:\n' -}}
+            {%- for tool in tools -%}
+                {%- set t = tool.function if tool.function is defined else tool -%}
+                {{- t | tojson(indent=4) -}}
+                {{- '\n\n' -}}
+            {%- endfor -%}
+            {{- 'CRITICAL INSTRUCTIONS FOR TOOL USE:\n1. You MUST put ALL your reasoning and planning inside the `<think>` block.\n2. Do NOT output any JSON, tool calls, or patches inside the `<think>` block.\n3. ONLY AFTER closing the tag with `</think>`, you MUST output a pure JSON object matching the exact structure:\n{"name": "the_tool_name", "parameters": {"param1": "value"}}\n4. Do not echo internal XML context tags like <environment_context>.' -}}
+        {%- endif -%}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- '<think></think>' -}}
+        {%- if message.tool_calls is defined and message.tool_calls|length > 0 -%}
+            {%- for tool_call in message.tool_calls -%}
+                {%- set fn = tool_call.function if tool_call.function is defined else tool_call -%}
+                {{- '{"name": "' ~ fn.name ~ '", "parameters": ' -}}
+                {%- if fn.arguments is string -%}
+                    {{- fn.arguments -}}
+                {%- else -%}
+                    {{- fn.arguments | tojson -}}
+                {%- endif -%}
+                {{- '}' -}}
+            {%- endfor -%}
+        {%- else -%}
+            {{- message['content'] | default('', true) | trim -}}
+        {%- endif -%}
+    {%- elif message['role'] == 'tool' -%}
+        {{- message['content'] | trim -}}
+    {%- else -%}
+        {{- message['content'] | trim -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>\n' -}}
+{%- endif -%}
