@@ -203,10 +203,27 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 } else {
                     json chatcmpl_outputs = item.at("output");
                     for (json & chatcmpl_output : chatcmpl_outputs) {
-                        if (!chatcmpl_output.contains("type") || chatcmpl_output.at("type") != "input_text") {
-                            throw std::invalid_argument("Output of tool call should be 'Input text'");
+                        if (!chatcmpl_output.contains("type")) {
+                            throw std::invalid_argument("Output of tool call needs a 'type'");
                         }
-                        chatcmpl_output["type"] = "text";
+                        const std::string out_type = chatcmpl_output.at("type");
+                        if (out_type == "input_text") {
+                            chatcmpl_output["type"] = "text";
+                        } else if (out_type == "input_image") {
+                            // 도구가 이미지를 돌려줄 수 있다(view_image 등). 사용자 메시지
+                            // 경로와 같은 모양으로 바꾼다 — 여기서 막으면 멀티모달 모델을
+                            // 띄워 놓고도 에이전트가 렌더를 볼 수 없다.
+                            if (!chatcmpl_output.contains("image_url")) {
+                                throw std::invalid_argument("'image_url' is required");
+                            }
+                            json url = chatcmpl_output.at("image_url");
+                            chatcmpl_output = json {
+                                {"type", "image_url"},
+                                {"image_url", url.is_object() ? url : json {{"url", url}}},
+                            };
+                        } else {
+                            throw std::invalid_argument("Output of tool call should be 'input_text' or 'input_image'");
+                        }
                     }
                     chatcmpl_messages.push_back(json {
                         {"content",      chatcmpl_outputs},
